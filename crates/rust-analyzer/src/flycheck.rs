@@ -149,6 +149,16 @@ pub(crate) struct FlycheckHandle {
     generation: AtomicUsize,
 }
 
+#[derive(Debug)]
+pub(crate) enum RestartPackageTarget {
+    Cargo {
+        package: Arc<PackageId>,
+        target: Option<Target>,
+        workspace_deps: Option<FxHashSet<Arc<PackageId>>>,
+    },
+    Custom(project_model::project_json::Runnable),
+}
+
 impl FlycheckHandle {
     pub(crate) fn spawn(
         id: usize,
@@ -180,29 +190,18 @@ impl FlycheckHandle {
     pub(crate) fn restart_workspace(&self, saved_file: Option<AbsPathBuf>) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.sender
-            .send(StateChange::Restart {
-                generation,
-                scope: FlycheckScope::Workspace,
-                saved_file,
-                target: None,
-            })
+            .send(StateChange::Restart { generation, scope: FlycheckScope::Workspace, saved_file })
             .unwrap();
     }
 
     /// Schedule a re-start of the cargo check worker to do a package wide check.
-    pub(crate) fn restart_for_package(
-        &self,
-        package: Arc<PackageId>,
-        target: Option<Target>,
-        workspace_deps: Option<FxHashSet<Arc<PackageId>>>,
-    ) {
+    pub(crate) fn restart_for_package(&self, target: RestartPackageTarget) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.sender
             .send(StateChange::Restart {
                 generation,
-                scope: FlycheckScope::Package { package, workspace_deps },
+                scope: FlycheckScope::Package(target),
                 saved_file: None,
-                target,
             })
             .unwrap();
     }
@@ -292,7 +291,7 @@ pub(crate) enum Progress {
 
 enum FlycheckScope {
     Workspace,
-    Package { package: Arc<PackageId>, workspace_deps: Option<FxHashSet<Arc<PackageId>>> },
+    Package(RestartPackageTarget),
 }
 
 enum StateChange {
@@ -300,7 +299,6 @@ enum StateChange {
         generation: DiagnosticsGeneration,
         scope: FlycheckScope,
         saved_file: Option<AbsPathBuf>,
-        target: Option<Target>,
     },
     Cancel,
 }
@@ -400,7 +398,6 @@ impl FlycheckActor {
                     generation,
                     scope,
                     saved_file,
-                    target,
                 }) => {
                     // Cancel the previously spawned process
                     self.cancel_check_process();
@@ -411,7 +408,7 @@ impl FlycheckActor {
                         }
                     }
 
-                    let command = self.check_command(&scope, saved_file.as_deref(), target);
+                    let command = self.check_command(&scope, saved_file.as_deref());
                     self.scope = scope;
                     self.generation = generation;
 
@@ -464,7 +461,11 @@ impl FlycheckActor {
                                     kind: ClearDiagnosticsKind::All(ClearScope::Workspace),
                                 });
                             }
-                            FlycheckScope::Package { package, workspace_deps } => {
+                            FlycheckScope::Package(RestartPackageTarget::Cargo {
+                                package,
+                                workspace_deps,
+                                ..
+                            }) => {
                                 for pkg in
                                     std::iter::once(package).chain(workspace_deps.iter().flatten())
                                 {
@@ -476,6 +477,7 @@ impl FlycheckActor {
                                     });
                                 }
                             }
+                            FlycheckScope::Package(RestartPackageTarget::Custom(_)) => {}
                         }
                     } else if res.is_ok() {
                         // We clear diagnostics for packages on
@@ -492,7 +494,11 @@ impl FlycheckActor {
                                     ),
                                 });
                             }
-                            FlycheckScope::Package { package, workspace_deps } => {
+                            FlycheckScope::Package(RestartPackageTarget::Cargo {
+                                package,
+                                workspace_deps,
+                                ..
+                            }) => {
                                 for pkg in
                                     std::iter::once(package).chain(workspace_deps.iter().flatten())
                                 {
@@ -505,6 +511,7 @@ impl FlycheckActor {
                                     });
                                 }
                             }
+                            FlycheckScope::Package(RestartPackageTarget::Custom(_)) => {}
                         }
                     }
                     self.clear_diagnostics_state();
@@ -610,8 +617,22 @@ impl FlycheckActor {
         &self,
         scope: &FlycheckScope,
         saved_file: Option<&AbsPath>,
-        target: Option<Target>,
     ) -> Option<Command> {
+        let (package, target) = match scope {
+            FlycheckScope::Package(RestartPackageTarget::Custom(runnable)) => {
+                let mut cmd =
+                    toolchain::command(&runnable.program, &runnable.cwd, &FxHashMap::default());
+
+                cmd.args(runnable.args.iter());
+
+                return Some(cmd);
+            }
+            FlycheckScope::Package(RestartPackageTarget::Cargo { package, target, .. }) => {
+                (Some(package), target.as_ref())
+            }
+            FlycheckScope::Workspace => (None, None),
+        };
+
         match &self.config {
             FlycheckConfig::CargoCommand { command, options, ansi_color_output } => {
                 let mut cmd =
@@ -624,9 +645,9 @@ impl FlycheckActor {
                 }
                 cmd.arg(command);
 
-                match scope {
-                    FlycheckScope::Workspace => cmd.arg("--workspace"),
-                    FlycheckScope::Package { package, .. } => cmd.arg("-p").arg(&package.repr),
+                match package {
+                    None => cmd.arg("--workspace"),
+                    Some(package) => cmd.arg("-p").arg(&package.repr),
                 };
 
                 if let Some(tgt) = target {
