@@ -29,28 +29,23 @@ jobs:
             arch: x86_64
             target: x86_64-unknown-linux-gnu
             container: quay.io/pypa/manylinux_2_28_x86_64
-            pgo: clap-rs/clap@v4.5.36
           - runner: ubuntu-22.04-arm
             os: linux
             arch: aarch64
             target: aarch64-unknown-linux-gnu
             container: quay.io/pypa/manylinux_2_28_aarch64
-            pgo: clap-rs/clap@v4.5.36
           - runner: windows-2022
             os: windows
             arch: x86_64
             target: x86_64-pc-windows-msvc
-            pgo: clap-rs/clap@v4.5.36
           - runner: macos-13
             os: darwin
             arch: x86_64
             target: x86_64-apple-darwin
-            pgo: clap-rs/clap@v4.5.36
           - runner: macos-14
             os: darwin
             arch: aarch64
             target: aarch64-apple-darwin
-            pgo: clap-rs/clap@v4.5.36
 
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
@@ -78,11 +73,11 @@ jobs:
       - name: Install Rust toolchain
         run: |
           rustup update --no-self-update stable
-          rustup component add rust-src ${{ matrix.pgo && 'llvm-tools' || '' }}
+          rustup component add rust-src
           rustup target add ${{ matrix.target }}
 
       - name: Build rust-analyzer
-        run: cargo xtask dist --client-patch-version ${{ github.run_number }} ${{ matrix.pgo && format('--pgo {0}', matrix.pgo) || ''}}
+        run: cargo xtask dist --client-patch-version ${{ github.run_number }}
 
       - name: Generate archive
         run: |
